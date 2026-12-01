@@ -1,3 +1,3 @@
-from .qwen3_tts import Model, ModelConfig
+from .qwen3_tts import Model, ModelConfig, Qwen3VoicePrompt
 
-__all__ = ["Model", "ModelConfig"]
+__all__ = ["Model", "ModelConfig", "Qwen3VoicePrompt"]

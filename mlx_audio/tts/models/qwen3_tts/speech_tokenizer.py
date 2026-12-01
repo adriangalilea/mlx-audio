@@ -9,17 +9,6 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from mlx_audio.codec.models.mimi.mimi import _reset_kv_cache
-from mlx_audio.codec.models.mimi.modules import (
-    ConvDownsample1d,
-    ProjectedTransformer,
-    SeanetConfig,
-    SeanetEncoder,
-)
-from mlx_audio.codec.models.mimi.modules import (
-    SplitResidualVectorQuantizer as MimiSplitRVQ,
-)
-from mlx_audio.codec.models.mimi.modules import TransformerConfig
 from mlx_audio.lm.models.base import create_attention_mask
 from mlx_audio.lm.models.cache import KVCache, RotatingKVCache
 
@@ -970,6 +959,15 @@ class Qwen3TTSSpeechTokenizerEncoder(nn.Module):
     """
 
     def __init__(self, config: Qwen3TTSTokenizerEncoderConfig):
+        from mlx_audio.codec.models.mimi.modules import (
+            ConvDownsample1d,
+            ProjectedTransformer,
+            SeanetConfig,
+            SeanetEncoder,
+            SplitResidualVectorQuantizer,
+            TransformerConfig,
+        )
+
         super().__init__()
         self.config = config
         self.valid_num_quantizers = 16  # Only first 16 quantizers are used for ICL
@@ -1033,7 +1031,7 @@ class Qwen3TTSSpeechTokenizerEncoder(nn.Module):
         )
 
         # SplitResidualVectorQuantizer
-        self.quantizer = MimiSplitRVQ(
+        self.quantizer = SplitResidualVectorQuantizer(
             dim=config.codebook_dim,
             input_dim=config.hidden_size,
             output_dim=config.hidden_size,
@@ -1052,6 +1050,8 @@ class Qwen3TTSSpeechTokenizerEncoder(nn.Module):
         Returns:
             codes: [batch, num_quantizers, time]
         """
+        from mlx_audio.codec.models.mimi.mimi import _reset_kv_cache
+
         self.encoder.reset_state()
         for c in self.encoder_cache:
             _reset_kv_cache(c)

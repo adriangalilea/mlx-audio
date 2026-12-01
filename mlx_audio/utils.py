@@ -374,6 +374,7 @@ def base_load_model(
     model_remapping: dict,
     lazy: bool = False,
     strict: bool = False,
+    post_load_options: Optional[dict] = None,
     **kwargs,
 ) -> nn.Module:
     """
@@ -386,6 +387,7 @@ def base_load_model(
         lazy: If False, evaluate model parameters immediately.
         strict: If True, raise an error if any weights are missing. If False,
             log a warning naming any parameters that were left unloaded.
+        post_load_options: Model-specific keyword arguments for resource initialization.
         **kwargs: Additional keyword arguments (revision, force_download).
 
     Returns:
@@ -506,7 +508,11 @@ def base_load_model(
 
     # Call post-load hook if the model defines one
     if hasattr(model_class.Model, "post_load_hook"):
-        model = model_class.Model.post_load_hook(model, model_path)
+        model = model_class.Model.post_load_hook(
+            model, model_path, **(post_load_options or {})
+        )
+    elif post_load_options:
+        raise ValueError(f"{model_type} has no post-load options")
 
     if missing:
         _warn_unloaded_parameters(model, missing, source_model_path)

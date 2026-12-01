@@ -32,6 +32,15 @@ from .speech_tokenizer import Qwen3TTSSpeechTokenizer
 from .talker import Qwen3TTSTalkerForConditionalGeneration
 
 
+@dataclass(frozen=True)
+class Qwen3VoicePrompt:
+    """Reference conditioning for a Base model and its speech tokenizer."""
+
+    ref_codes: mx.array
+    ref_text_ids: mx.array
+    speaker_embed: Optional[mx.array]
+
+
 @dataclass
 class Qwen3BatchInputs:
     input_embeds: mx.array
@@ -224,8 +233,7 @@ class Model(nn.Module):
         pitch: Optional[float] = 1.0,
         **kwargs,
     ) -> bool:
-        del kwargs
-        if stream:
+        if stream or kwargs.get("voice_prompt") is not None:
             return False
         if speed not in (None, 1.0) or pitch not in (None, 1.0):
             return False
@@ -637,12 +645,40 @@ class Model(nn.Module):
             batch_inputs.attention_mask,
         )
 
+    def prepare_voice_prompt(
+        self, ref_audio: mx.array, ref_text: str
+    ) -> Qwen3VoicePrompt:
+        """Encode a waveform and its transcript once for repeated generation."""
+        if self.tokenizer is None or self.speech_tokenizer is None:
+            raise ValueError("Text and speech tokenizers are required for voice cloning")
+        key = (ref_text, (ref_audio.size, float(ref_audio.sum())))
+        if key in self._icl_cache:
+            ref_codes, ref_text_ids = self._icl_cache[key]
+        else:
+            audio = ref_audio
+            if audio.ndim == 1:
+                audio = audio[None, None, :]
+            elif audio.ndim == 2:
+                audio = audio[None, :]
+            ref_codes = self.speech_tokenizer.encode(audio)
+            chat = f"<|im_start|>assistant\n{ref_text}<|im_end|>\n"
+            ref_text_ids = mx.array(self.tokenizer.encode(chat))[None, 3:-2]
+            mx.eval(ref_codes, ref_text_ids)
+            self._icl_cache[key] = (ref_codes, ref_text_ids)
+        speaker = (
+            self.extract_speaker_embedding(ref_audio)
+            if self.speaker_encoder is not None
+            else None
+        )
+        return Qwen3VoicePrompt(ref_codes, ref_text_ids, speaker)
+
     def _prepare_icl_generation_inputs(
         self,
         text: str,
-        ref_audio: mx.array,
-        ref_text: str,
+        ref_audio: Optional[mx.array],
+        ref_text: Optional[str],
         language: str = "auto",
+        voice_prompt: Optional[Qwen3VoicePrompt] = None,
     ) -> Tuple[mx.array, mx.array, mx.array, mx.array]:
         """Prepare inputs for ICL (In-Context Learning) voice cloning.
 
@@ -668,34 +704,14 @@ class Model(nn.Module):
 
         config = self.config.talker_config
 
-        ref_codes = None
-        ref_text_ids = None
-        ref_audio_fingerprint = (ref_audio.size, float(ref_audio.sum()))
-        cache_key = (ref_text, ref_audio_fingerprint)
-        if cache_key in self._icl_cache:
-            ref_codes, ref_text_ids = self._icl_cache[cache_key]
-
-        # 1. Encode reference audio -> ref_codes [1, 16, ref_time]
-        audio_for_spk = ref_audio  # Save original shape for speaker embedding
-        if ref_codes is None:
-            if ref_audio.ndim == 1:
-                ref_audio = ref_audio[None, None, :]  # [1, 1, samples]
-            elif ref_audio.ndim == 2:
-                ref_audio = ref_audio[None, :]  # [1, 1, samples]
-            ref_codes = self.speech_tokenizer.encode(ref_audio)  # [1, 16, ref_time]
-            mx.eval(ref_codes)
-
-        # 2. Tokenize ref_text and target_text separately
-        # ref_text format: <|im_start|>assistant\n{ref_text}<|im_end|>\n
-        if ref_text_ids is None:
-            ref_chat = f"<|im_start|>assistant\n{ref_text}<|im_end|>\n"
-            ref_ids = mx.array(self.tokenizer.encode(ref_chat))[None, :]
-            # Pure ref text tokens: skip first 3 (role) and last 2 (<|im_end|>\n)
-            ref_text_ids = ref_ids[:, 3:-2]
-
-        if cache_key not in self._icl_cache:
-            mx.eval(ref_text_ids)
-            self._icl_cache[cache_key] = (ref_codes, ref_text_ids)
+        if voice_prompt is None:
+            if ref_audio is None or ref_text is None:
+                raise ValueError(
+                    "Voice cloning requires a waveform and transcript or a prepared prompt"
+                )
+            voice_prompt = self.prepare_voice_prompt(ref_audio, ref_text)
+        ref_codes = voice_prompt.ref_codes
+        ref_text_ids = voice_prompt.ref_text_ids
 
         # target_text format: <|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n
         target_chat = (
@@ -772,9 +788,7 @@ class Model(nn.Module):
                 language_id = config.codec_language_id[language.lower()]
 
         # 8. Speaker embedding (ICL still uses x-vector)
-        speaker_embed = None
-        if self.speaker_encoder is not None:
-            speaker_embed = self.extract_speaker_embedding(audio_for_spk)
+        speaker_embed = voice_prompt.speaker_embed
 
         # 9. Build codec prefix (think/nothink + speaker + pad + bos)
         if language_id is None:
@@ -1173,6 +1187,7 @@ class Model(nn.Module):
         top_k: Optional[int] = None,
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
+        voice_prompt: Optional[Qwen3VoicePrompt] = None,
         **kwargs,
     ) -> Generator[GenerationResult, None, None]:
         """Generate audio from text.
@@ -1187,6 +1202,8 @@ class Model(nn.Module):
 
         Args:
             text: Input text to synthesize
+            voice_prompt: Prepared Base-model reference from prepare_voice_prompt(),
+                or the same three tensors restored from a matching checkpoint.
             voice: Speaker name (CustomVoice models only, e.g. 'Vivian', 'Ryan';
                 see model.get_supported_speakers()). Base models have no preset
                 voices — use ref_audio + ref_text to clone a voice instead.
@@ -1208,6 +1225,7 @@ class Model(nn.Module):
         Yields:
             GenerationResult objects with generated audio
         """
+        explicit_rep_penalty = repetition_penalty is not None
         options = self._resolve_generation_options(
             temperature, max_tokens, top_k, top_p, repetition_penalty
         )
@@ -1216,6 +1234,17 @@ class Model(nn.Module):
         top_k = options["top_k"]
         top_p = options["top_p"]
         repetition_penalty = options["repetition_penalty"]
+
+        if voice_prompt is not None and (
+            getattr(self.config, "tts_model_type", "base") != "base"
+            or ref_audio is not None
+            or ref_text is not None
+            or voice is not None
+            or instruct is not None
+        ):
+            raise ValueError(
+                "voice_prompt requires a Base model and is the sole voice reference"
+            )
 
         # Load reference audio if provided (handles file paths and mx.array)
         if ref_audio is not None:
@@ -1278,14 +1307,19 @@ class Model(nn.Module):
             and self.speech_tokenizer.has_encoder
         )
 
-        if use_icl:
+        if use_icl or voice_prompt is not None:
             # ICL mode needs stronger repetition penalty to prevent code
             # degeneration with long reference audio prefills
-            icl_rep_penalty = max(repetition_penalty, 1.5)
+            icl_rep_penalty = (
+                repetition_penalty
+                if explicit_rep_penalty
+                else max(repetition_penalty, 1.5)
+            )
             yield from self._generate_icl(
                 text=text,
                 ref_audio=ref_audio,
                 ref_text=ref_text,
+                voice_prompt=voice_prompt,
                 language=lang_code,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -1295,6 +1329,7 @@ class Model(nn.Module):
                 verbose=verbose,
                 stream=stream,
                 streaming_interval=streaming_interval,
+                streaming_context_size=streaming_context_size,
             )
             return
 
@@ -2249,8 +2284,8 @@ class Model(nn.Module):
     def _generate_icl(
         self,
         text: str,
-        ref_audio: mx.array,
-        ref_text: str,
+        ref_audio: Optional[mx.array],
+        ref_text: Optional[str],
         language: str = "auto",
         temperature: float = 0.9,
         max_tokens: int = 4096,
@@ -2261,6 +2296,7 @@ class Model(nn.Module):
         stream: bool = False,
         streaming_interval: float = 2.0,
         streaming_context_size: int = 25,
+        voice_prompt: Optional[Qwen3VoicePrompt] = None,
     ) -> Generator[GenerationResult, None, None]:
         """Generate speech using ICL (In-Context Learning) voice cloning.
 
@@ -2280,6 +2316,7 @@ class Model(nn.Module):
                 ref_audio=ref_audio,
                 ref_text=ref_text,
                 language=language,
+                voice_prompt=voice_prompt,
             )
         )
 
@@ -2872,8 +2909,12 @@ class Model(nn.Module):
         return load(path)
 
     @classmethod
-    def post_load_hook(cls, model: "Model", model_path: Path) -> "Model":
-        """Initialize tokenizer and other resources after weight loading."""
+    def post_load_hook(
+        cls, model: "Model", model_path: Path, *, load_reference_encoders: bool = True
+    ) -> "Model":
+        """Load the speech decoder. Raw voice cloning also needs reference encoders."""
+        if not load_reference_encoders:
+            model.speaker_encoder = None
         try:
             from transformers import AutoTokenizer
 
@@ -2900,7 +2941,7 @@ class Model(nn.Module):
                         tokenizer_config_dict["decoder_config"],
                     )
                     decoder_config = Qwen3TTSTokenizerDecoderConfig(**filtered)
-                if "encoder_config" in tokenizer_config_dict:
+                if load_reference_encoders and "encoder_config" in tokenizer_config_dict:
                     filtered = filter_dict_for_dataclass(
                         Qwen3TTSTokenizerEncoderConfig,
                         tokenizer_config_dict["encoder_config"],
@@ -2925,7 +2966,12 @@ class Model(nn.Module):
 
                 tokenizer_weights = {}
                 for wf in speech_tokenizer_path.glob("*.safetensors"):
-                    tokenizer_weights.update(mx.load(str(wf)))
+                    tensors = mx.load(str(wf))
+                    if not load_reference_encoders:
+                        tensors = {
+                            k: v for k, v in tensors.items() if k.startswith("decoder.")
+                        }
+                    tokenizer_weights.update(tensors)
 
                 if tokenizer_weights:
                     tokenizer_weights = Qwen3TTSSpeechTokenizer.sanitize(
