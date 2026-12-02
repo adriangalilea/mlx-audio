@@ -1188,6 +1188,7 @@ class Model(nn.Module):
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
         voice_prompt: Optional[Qwen3VoicePrompt] = None,
+        split_first_chunk: bool = False,
         **kwargs,
     ) -> Generator[GenerationResult, None, None]:
         """Generate audio from text.
@@ -1204,6 +1205,8 @@ class Model(nn.Module):
             text: Input text to synthesize
             voice_prompt: Prepared Base-model reference from prepare_voice_prompt(),
                 or the same three tensors restored from a matching checkpoint.
+            split_first_chunk: Split the first ICL streaming interval into two
+                chunks. Subsequent chunks end on the regular frame boundaries.
             voice: Speaker name (CustomVoice models only, e.g. 'Vivian', 'Ryan';
                 see model.get_supported_speakers()). Base models have no preset
                 voices — use ref_audio + ref_text to clone a voice instead.
@@ -1320,6 +1323,7 @@ class Model(nn.Module):
                 ref_audio=ref_audio,
                 ref_text=ref_text,
                 voice_prompt=voice_prompt,
+                split_first_chunk=split_first_chunk,
                 language=lang_code,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -2297,6 +2301,7 @@ class Model(nn.Module):
         streaming_interval: float = 2.0,
         streaming_context_size: int = 25,
         voice_prompt: Optional[Qwen3VoicePrompt] = None,
+        split_first_chunk: bool = False,
     ) -> Generator[GenerationResult, None, None]:
         """Generate speech using ICL (In-Context Learning) voice cloning.
 
@@ -2350,6 +2355,11 @@ class Model(nn.Module):
         # Initialize streaming state
         if stream:
             streaming_chunk_size = max(1, int(streaming_interval * 12.5))
+            next_boundary = (
+                max(1, streaming_chunk_size // 2)
+                if split_first_chunk
+                else streaming_chunk_size
+            )
             decoded_tokens = 0
             chunk_start_time = time.time()
             self.speech_tokenizer.decoder.reset_streaming_state()
@@ -2444,7 +2454,7 @@ class Model(nn.Module):
             pbar.update(1)
 
             # Streaming: incrementally decode only new tokens
-            if stream and len(generated_codes) - decoded_tokens >= streaming_chunk_size:
+            if stream and len(generated_codes) == next_boundary:
                 new_tokens = len(generated_codes) - decoded_tokens
                 codes_chunk = mx.stack(generated_codes[decoded_tokens:], axis=1)
                 codes_for_decoder = mx.transpose(codes_chunk, (0, 2, 1))
@@ -2455,6 +2465,9 @@ class Model(nn.Module):
                 mx.eval(audio_chunk)
 
                 decoded_tokens = len(generated_codes)
+                next_boundary = (
+                    decoded_tokens // streaming_chunk_size + 1
+                ) * streaming_chunk_size
 
                 chunk_elapsed = time.time() - chunk_start_time
                 chunk_audio_dur = audio_chunk.shape[0] / self.sample_rate
@@ -2910,17 +2923,24 @@ class Model(nn.Module):
 
     @classmethod
     def post_load_hook(
-        cls, model: "Model", model_path: Path, *, load_reference_encoders: bool = True
+        cls,
+        model: "Model",
+        model_path: Path,
+        *,
+        load_reference_encoders: bool = True,
+        text_tokenizer=None,
     ) -> "Model":
         """Load the speech decoder. Raw voice cloning also needs reference encoders."""
         if not load_reference_encoders:
             model.speaker_encoder = None
-        try:
-            from transformers import AutoTokenizer
+        if text_tokenizer is None:
+            try:
+                from transformers import AutoTokenizer
 
-            model.tokenizer = AutoTokenizer.from_pretrained(str(model_path))
-        except Exception as e:
-            print(f"Warning: Could not load tokenizer: {e}")
+                text_tokenizer = AutoTokenizer.from_pretrained(str(model_path))
+            except Exception as e:
+                print(f"Warning: Could not load tokenizer: {e}")
+        model.tokenizer = text_tokenizer
 
         # Load speech tokenizer if available
         speech_tokenizer_path = model_path / "speech_tokenizer"
